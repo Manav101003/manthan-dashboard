@@ -37,8 +37,9 @@ async function runMigrations(db) {
         );
     `);
 
-    // Test enhancements: Drive link + online MCQ support
+    // Test enhancements: FilePath + Drive link + online MCQ support
     await db.query(`
+        ALTER TABLE tests ADD COLUMN IF NOT EXISTS FilePath TEXT;
         ALTER TABLE tests ADD COLUMN IF NOT EXISTS DriveLink TEXT;
         ALTER TABLE tests ADD COLUMN IF NOT EXISTS TestType TEXT DEFAULT 'Paper';
         CREATE TABLE IF NOT EXISTS test_questions (

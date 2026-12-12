@@ -31,7 +31,14 @@ async function saveHomework(e) {
     var r = await post("/api/homework", { BatchId: $("hw_batch").value, Title: $("hw_title").value, Description: $("hw_desc").value, Subject: $("hw_subj").value, DueDate: $("hw_due").value });
     if (r.success) { toast("Homework added"); closeModal(); loadHomework(); } else toast("Error", "error");
 }
-async function deleteHomework(id) { if (confirm("Delete this homework?")) { var r = await del("/api/homework/" + id); if (r.success) { toast("Deleted"); loadHomework(); } else { toast(r.error || "Delete failed", "error"); } } }
+async function deleteHomework(id) {
+    if (!confirm("Delete this homework?")) return;
+    patchCacheArray('/api/homework', function(h) { return String(h.HomeworkId) !== String(id); });
+    toast("Deleted");
+    loadHomework();
+    var r = await del("/api/homework/" + id);
+    if (!r.success) { toast(r.error || "Delete failed", "error"); clearApiCache(); loadHomework(); }
+}
 
 // ═══ Tests Page ═══
 function mqEsc(s) {
@@ -111,9 +118,11 @@ function resourceButtons(t) {
 
 // Student test list (only their batch)
 async function loadStudentTests(list) {
-    var me = await api('/api/students/' + currentUser.id);
-    var myBatches = await api('/api/students/' + currentUser.id + '/batches');
-    var results = await api('/api/results?studentId=' + currentUser.id);
+    var [me, myBatches, results] = await Promise.all([
+        api('/api/students/' + currentUser.id),
+        api('/api/students/' + currentUser.id + '/batches'),
+        api('/api/results?studentId=' + currentUser.id)
+    ]);
     var myResults = Array.isArray(results) ? results : [];
     var resultByTest = {};
     myResults.forEach(function(r) { resultByTest[String(r.TestId)] = r; });
@@ -163,7 +172,7 @@ function showTestForm() {
             '<div class="form-row"><div class="form-group"><label>Batch *</label><select id="tt_batch">' + opts + '</select></div><div class="form-group"><label>Subject</label><input id="tt_subj"></div></div>' +
             '<div class="form-group"><label>Test Type *</label><select id="tt_type" onchange="toggleTestType()"><option value="Paper">Question Paper (file / Drive link)</option><option value="MCQ">Online MCQ (auto-graded)</option></select></div>' +
             '<div class="form-row"><div class="form-group"><label>Date *</label><input type="date" id="tt_date" required></div><div class="form-group"><label>Time</label><input type="time" id="tt_time"></div></div>' +
-            '<div class="form-row"><div class="form-group" id="tt_marks_group"><label>Max Marks</label><input type="number" id="tt_marks" value="100"></div><div class="form-group"><label>Duration</label><input id="tt_dur" placeholder="e.g. 1 hour"></div></div>' +
+            '<div class="form-row"><div class="form-group" id="tt_marks_group"><label>Max Marks</label><input type="number" id="tt_marks" value="100"></div><div class="form-group"><label>Duration (MCQ timer)</label><input id="tt_dur" placeholder="e.g. 30 mins, 1 hour"></div></div>' +
             '<div class="form-group"><label><i class="fas fa-link" style="color:var(--accent)"></i> Google Drive Link (optional)</label><input id="tt_drive" placeholder="https://drive.google.com/file/d/..."><small style="color:var(--text-muted);font-size:.72rem">A Drive link to the question paper, notes or answer key.</small></div>' +
             '<div class="form-group" id="tt_file_group"><label><i class="fas fa-paperclip" style="color:var(--accent)"></i> Attach Question Paper (optional)</label>' +
             '<input type="file" id="tt_file" accept=".pdf,.doc,.docx,.png,.jpg,.jpeg,.webp" onchange="previewTestFile(this)" style="display:none">' +
@@ -395,18 +404,93 @@ async function resetAttempts(testId) {
 
 async function deleteTest(id) {
     if (!confirm('Delete this test? Questions, submissions and marks for it will be removed.')) return;
+    patchCacheArray('/api/tests', function(t) { return String(t.TestId) !== String(id); });
+    toast('Deleted');
+    loadTests();
     var r = await del('/api/tests/' + id);
-    if (r.success) { toast('Deleted'); loadTests(); } else toast(r.error || 'Delete failed', 'error');
+    if (!r.success) { toast(r.error || 'Delete failed', 'error'); clearApiCache(); loadTests(); }
 }
 
 // Student: take an online MCQ test
 var quizCache = { test: null, questions: [] };
+var _quizTimerInterval = null;
+var _quizSubmitting = false;
+
+function parseDurationSeconds(dur) {
+    if (!dur) return 0;
+    var s = String(dur).trim().toLowerCase();
+    if (!s) return 0;
+    var total = 0;
+    var hrMatch = s.match(/(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|h)\b/);
+    var minMatch = s.match(/(\d+(?:\.\d+)?)\s*(?:minutes?|mins?|m)\b/);
+    var secMatch = s.match(/(\d+(?:\.\d+)?)\s*(?:seconds?|secs?|s)\b/);
+    if (hrMatch) total += Math.round(parseFloat(hrMatch[1]) * 3600);
+    if (minMatch) total += Math.round(parseFloat(minMatch[1]) * 60);
+    if (secMatch) total += Math.round(parseFloat(secMatch[1]));
+    if (!hrMatch && !minMatch && !secMatch) {
+        var num = parseFloat(s);
+        if (!isNaN(num) && num > 0) total = Math.round(num * 60);
+    }
+    return total > 0 ? total : 0;
+}
+
+function formatCountdown(secs) {
+    secs = Math.max(0, Math.floor(secs));
+    var h = Math.floor(secs / 3600);
+    var m = Math.floor((secs % 3600) / 60);
+    var s = secs % 60;
+    var pad = function(n) { return n < 10 ? '0' + n : String(n); };
+    return h > 0 ? (h + ':' + pad(m) + ':' + pad(s)) : (pad(m) + ':' + pad(s));
+}
+
+function stopQuizTimer() {
+    if (_quizTimerInterval) {
+        clearInterval(_quizTimerInterval);
+        _quizTimerInterval = null;
+    }
+}
+
+function startQuizTimer(testId, totalSecs) {
+    stopQuizTimer();
+    var storageKey = 'manthan_quiz_start_' + testId + '_' + (currentUser ? currentUser.id : '0');
+    var startTs = parseInt(localStorage.getItem(storageKey), 10);
+    if (!startTs || isNaN(startTs)) {
+        startTs = Date.now();
+        try { localStorage.setItem(storageKey, String(startTs)); } catch (e) {}
+    }
+
+    function tick() {
+        var textEl = document.getElementById('quizTimerText');
+        var badgeEl = document.getElementById('quizTimerBadge');
+        if (!textEl) { stopQuizTimer(); return; }
+        var elapsed = Math.floor((Date.now() - startTs) / 1000);
+        var rem = Math.max(0, totalSecs - elapsed);
+        textEl.textContent = formatCountdown(rem);
+        if (badgeEl) badgeEl.classList.toggle('urgent', rem <= 60);
+        if (rem <= 0) {
+            stopQuizTimer();
+            toast("Time's up! Submitting your test...", 'info');
+            submitQuiz(testId, true);
+        }
+    }
+
+    tick();
+    _quizTimerInterval = setInterval(tick, 1000);
+}
+
 async function startQuiz(testId) {
+    stopQuizTimer();
+    _quizSubmitting = false;
     var q = await api('/api/tests/' + testId + '/quiz?studentId=' + currentUser.id);
     if (!q || q.error) { toast(q && q.error ? q.error : 'Could not load test', 'error'); return; }
     quizCache = { test: q.test, questions: q.questions || [] };
     if (q.attempt) { showQuizResult(q.attempt, null); return; }
     if (!q.questions || !q.questions.length) { toast('This test has no questions yet', 'error'); return; }
+
+    var totalSecs = parseDurationSeconds(q.test.Duration);
+    var timerHtml = totalSecs > 0
+        ? '<span id="quizTimerBadge" class="quiz-timer-badge"><i class="fas fa-hourglass-half" aria-hidden="true"></i> <strong id="quizTimerText">' + formatCountdown(totalSecs) + '</strong></span>'
+        : (q.test.Duration ? '<span><i class="fas fa-clock"></i> ' + mqEsc(q.test.Duration) + '</span>' : '');
 
     var qHtml = q.questions.map(function(question, idx) {
         var opts = ['A', 'B', 'C', 'D'].map(function(k) {
@@ -419,14 +503,17 @@ async function startQuiz(testId) {
 
     openModal('<div class="modal-header"><h2><i class="fas fa-play-circle"></i> ' + mqEsc(q.test.TestName) + '</h2><button class="modal-close" onclick="closeModal()"><i class="fas fa-times"></i></button></div>' +
         '<div class="modal-form" style="max-height:72vh;overflow-y:auto">' +
-        '<div class="quiz-meta"><span><i class="fas fa-question-circle"></i> ' + q.questions.length + ' questions</span><span><i class="fas fa-star"></i> ' + q.maxMarks + ' marks</span>' + (q.test.Duration ? '<span><i class="fas fa-clock"></i> ' + mqEsc(q.test.Duration) + '</span>' : '') + '</div>' +
+        '<div class="quiz-meta"><span><i class="fas fa-question-circle"></i> ' + q.questions.length + ' questions</span><span><i class="fas fa-star"></i> ' + q.maxMarks + ' marks</span>' + timerHtml + '</div>' +
         (q.test.Description ? '<div class="pay-note" style="margin-bottom:12px"><i class="fas fa-info-circle"></i> ' + mqEsc(q.test.Description) + '</div>' : '') +
         '<div>' + qHtml + '</div>' +
         '<div class="modal-actions"><button class="btn btn-outline" onclick="closeModal()">Cancel</button><button class="btn btn-primary" onclick="submitQuiz(' + testId + ')"><i class="fas fa-paper-plane"></i> Submit Test</button></div>' +
         '</div>');
+
+    if (totalSecs > 0) startQuizTimer(testId, totalSecs);
 }
 
-async function submitQuiz(testId) {
+async function submitQuiz(testId, isAuto) {
+    if (_quizSubmitting) return;
     var answers = {};
     var unanswered = 0;
     quizCache.questions.forEach(function(q) {
@@ -434,9 +521,15 @@ async function submitQuiz(testId) {
         if (sel) answers[q.QuestionId] = sel.value;
         else unanswered++;
     });
-    if (unanswered > 0 && !confirm(unanswered + ' question(s) are unanswered. Submit anyway?')) return;
+    if (!isAuto && unanswered > 0 && !confirm(unanswered + ' question(s) are unanswered. Submit anyway?')) return;
+
+    _quizSubmitting = true;
+    stopQuizTimer();
+    var storageKey = 'manthan_quiz_start_' + testId + '_' + (currentUser ? currentUser.id : '0');
+    try { localStorage.removeItem(storageKey); } catch (e) {}
 
     var r = await post('/api/tests/' + testId + '/submit', { StudentId: currentUser.id, Answers: answers });
+    _quizSubmitting = false;
     if (r.success) { showQuizResult(null, r); }
     else if (r.alreadySubmitted) { toast('You already submitted this test'); showQuizResult(r.attempt, null); }
     else toast(r.error || 'Could not submit test', 'error');
@@ -472,9 +565,15 @@ function showQuizResult(attempt, result) {
 }
 
 // ═══ Results Page - Class-wise Sectioned with Test Names ═══
+var _resultsById = {};
+var _bulkFeedback = {};
+var _bulkStudentNames = {};
+
 async function loadResults() {
     var results = await api('/api/results' + (currentUser.role === 'student' ? '?studentId=' + currentUser.id : ''));
     var list = Array.isArray(results) ? results : [];
+    _resultsById = {};
+    list.forEach(function(r) { if (r && r.ResultId != null) _resultsById[r.ResultId] = r; });
     var addBtn = currentUser.role !== "student" ? "<button class=\"btn btn-primary\" onclick=\"showResultForm()\"><i class=\"fas fa-plus\"></i> Add Result</button>" : "";
 
     // Group by class
@@ -486,6 +585,7 @@ async function loadResults() {
         var testKey = r.TestId + "_" + r.TestName;
         if (!classSections[cls][testKey]) {
             classSections[cls][testKey] = {
+                testId: r.TestId,
                 testName: r.TestName,
                 subject: r.Subject || "-",
                 maxMarks: r.MaximumMarks,
@@ -532,19 +632,21 @@ async function loadResults() {
             sectionsHTML += "<span style=\"font-size:.8rem;color:var(--text-muted)\"><i class=\"fas fa-calendar\"></i> " + formatDate(test.testDate) + "</span>";
             sectionsHTML += "<span class=\"status-badge status-active\">Max: " + test.maxMarks + "</span>";
             if (currentUser.role === 'admin') {
-                sectionsHTML += "<button class=\"action-btn delete\" title=\"Delete all results for this test\" onclick=\"deleteTestResults(" + test.testId + ",'" + test.testName.replace(/'/g,"") + "')\" style=\"margin-left:8px\"><i class=\"fas fa-trash\"></i> Clear All</button>";
+                sectionsHTML += "<button type=\"button\" class=\"action-btn with-text\" title=\"Change results for this test\" onclick=\"openEditTestResults(" + test.testId + ")\"><i class=\"fas fa-edit\" aria-hidden=\"true\"></i> Change Result</button>";
+                sectionsHTML += "<button type=\"button\" class=\"action-btn delete with-text\" title=\"Delete all results for this test\" onclick=\"deleteTestResults(" + test.testId + ",'" + test.testName.replace(/'/g,"") + "')\"><i class=\"fas fa-trash\" aria-hidden=\"true\"></i> Clear All</button>";
             }
             sectionsHTML += "</div></div>";
 
             // Student results table
             var delHeader = currentUser.role === 'admin' ? "<th style=\"width:50px\">Action</th>" : "";
-            sectionsHTML += "<table><thead><tr><th style=\"width:40px\">#</th><th>Student</th><th>Marks</th><th>Percentage</th><th>Grade</th><th>Remarks</th>" + delHeader + "</tr></thead><tbody>";
+            sectionsHTML += "<table><thead><tr><th style=\"width:40px\">#</th><th>Student</th><th>Marks</th><th>Percentage</th><th>Grade</th><th>Feedback</th>" + delHeader + "</tr></thead><tbody>";
 
             test.students.forEach(function(r, idx) {
                 var pct = Math.round(r.MarksObtained / r.MaximumMarks * 100);
                 var color = pct >= 75 ? "var(--success)" : pct >= 50 ? "var(--warning)" : "var(--danger)";
                 var gradeColor = r.Grade === "A+" ? "var(--success)" : r.Grade === "A" ? "#00c9a7" : r.Grade === "B+" ? "#00b4d8" : r.Grade === "B" ? "var(--info)" : r.Grade === "C" ? "var(--warning)" : "var(--danger)";
                 var rankIcon = idx === 0 ? " <i class=\"fas fa-trophy\" style=\"color:#9E2A3A;font-size:.7rem\"></i>" : "";
+                var hasFb = !!(r.Remarks && String(r.Remarks).trim());
 
                 sectionsHTML += "<tr>";
                 sectionsHTML += "<td style=\"font-weight:600;color:var(--text-muted)\">" + (idx + 1) + "</td>";
@@ -552,7 +654,7 @@ async function loadResults() {
                 sectionsHTML += "<td><span style=\"font-weight:700\">" + r.MarksObtained + "</span><span style=\"color:var(--text-muted)\">/" + r.MaximumMarks + "</span></td>";
                 sectionsHTML += "<td><div style=\"display:flex;align-items:center;gap:8px\"><div style=\"flex:1;max-width:80px;height:6px;background:var(--border);border-radius:3px;overflow:hidden\"><div style=\"width:" + pct + "%;height:100%;background:" + color + ";border-radius:3px\"></div></div><span style=\"color:" + color + ";font-weight:700;font-size:.9rem\">" + pct + "%</span></div></td>";
                 sectionsHTML += "<td><span style=\"background:" + gradeColor + "22;color:" + gradeColor + ";padding:3px 10px;border-radius:12px;font-weight:700;font-size:.8rem\">" + (r.Grade || "-") + "</span></td>";
-                sectionsHTML += "<td style=\"color:var(--text-muted);font-size:.85rem\">" + (r.Remarks || "-") + "</td>";
+                sectionsHTML += "<td><button type=\"button\" class=\"btn-feedback" + (hasFb ? " has-feedback" : "") + "\" onclick=\"openResultFeedbackModal(" + r.ResultId + ")\"><i class=\"fas fa-comment-dots\" aria-hidden=\"true\"></i> Feedback</button></td>";
                 if (currentUser.role === 'admin') {
                     sectionsHTML += "<td><button class=\"action-btn delete\" title=\"Delete this result\" onclick=\"deleteResult(" + r.ResultId + ")\"><i class=\"fas fa-trash\"></i></button></td>";
                 }
@@ -577,17 +679,44 @@ async function loadResults() {
         "</div>" + sectionsHTML;
 }
 
-function showResultForm() {
-    api("/api/tests").then(function(tests) {
-        var tl = Array.isArray(tests) ? tests : [];
-        var tOpts = tl.map(function(t) { return '<option value="' + t.TestId + '" data-batch="' + t.BatchId + '" data-max="' + t.MaximumMarks + '">' + t.TestName + ' - ' + (t.Subject||'') + ' (' + (t.BatchName||t.Class||'') + ', Max:' + t.MaximumMarks + ')</option>'; }).join("");
-        openModal('<div class="modal-header"><h2><i class="fas fa-edit"></i> Upload Marks</h2><button class="modal-close" onclick="closeModal()"><i class="fas fa-times"></i></button></div>' +
+function openEditTestResults(testId) {
+    showResultForm(testId);
+}
+
+function showResultForm(preselectTestId) {
+    Promise.all([api("/api/tests"), api("/api/results")]).then(function(pair) {
+        var tl = Array.isArray(pair[0]) ? pair[0] : [];
+        var rl = Array.isArray(pair[1]) ? pair[1] : [];
+        var isEdit = preselectTestId != null;
+
+        var gradedIds = {};
+        rl.forEach(function(r) { if (r && r.TestId != null) gradedIds[String(r.TestId)] = true; });
+
+        var filtered = isEdit
+            ? tl.filter(function(t) { return String(t.TestId) === String(preselectTestId); })
+            : tl.filter(function(t) { return !gradedIds[String(t.TestId)]; });
+
+        if (!isEdit && !filtered.length) {
+            openModal('<div class="modal-header"><h2><i class="fas fa-edit"></i> Upload Marks</h2><button class="modal-close" onclick="closeModal()"><i class="fas fa-times"></i></button></div>' +
+                '<div class="empty-state" style="padding:28px 16px"><i class="fas fa-check-circle" style="color:var(--success);opacity:1"></i><h3>All tests are already graded</h3><p>Use <strong>Change Result</strong> on any test card to update marks or feedback.</p></div>' +
+                '<div class="modal-actions"><button type="button" class="btn btn-primary" onclick="closeModal()">Close</button></div>');
+            return;
+        }
+
+        var tOpts = filtered.map(function(t) {
+            var sel = isEdit && String(t.TestId) === String(preselectTestId) ? ' selected' : '';
+            return '<option value="' + t.TestId + '" data-batch="' + t.BatchId + '" data-max="' + t.MaximumMarks + '"' + sel + '>' + mqEsc(t.TestName) + ' - ' + mqEsc(t.Subject||'') + ' (' + mqEsc(t.BatchName||t.Class||'') + ', Max:' + t.MaximumMarks + ')</option>';
+        }).join("");
+
+        openModal('<div class="modal-header"><h2><i class="fas fa-edit"></i> ' + (isEdit ? 'Change Result' : 'Upload Marks') + '</h2><button class="modal-close" onclick="closeModal()"><i class="fas fa-times"></i></button></div>' +
             '<div class="modal-form" style="max-height:70vh;overflow-y:auto">' +
-            '<div class="form-group"><label>Select Test *</label><select id="bulk_test" onchange="loadBulkStudents()">' +
-            '<option value="">-- Choose a test --</option>' + tOpts + '</select></div>' +
+            '<div class="form-group"><label>' + (isEdit ? 'Test' : 'Select Ungraded Test *') + '</label><select id="bulk_test" onchange="loadBulkStudents()"' + (isEdit ? ' disabled' : '') + '>' +
+            (isEdit ? '' : '<option value="">-- Choose an ungraded test --</option>') + tOpts + '</select></div>' +
             '<div id="bulkStudentsList"></div>' +
             '<div id="bulkActions" style="display:none;margin-top:16px"><div class="modal-actions"><button type="button" class="btn btn-outline" onclick="closeModal()">Cancel</button><button type="button" class="btn btn-primary" onclick="saveBulkResults()"><i class="fas fa-save"></i> Save All Marks</button></div></div>' +
             '</div>');
+
+        if (isEdit) loadBulkStudents();
     });
 }
 
@@ -598,8 +727,10 @@ async function loadBulkStudents() {
     var batchId = opt.getAttribute("data-batch");
     var maxMarks = opt.getAttribute("data-max");
 
-    var students = await api("/api/students/batch/" + batchId);
-    var existingResults = await api("/api/results");
+    var [students, existingResults] = await Promise.all([
+        api("/api/students/batch/" + batchId),
+        api("/api/results")
+    ]);
     var testId = sel.value;
 
     // Build lookup of existing results for this test
@@ -617,15 +748,20 @@ async function loadBulkStudents() {
     }
 
     var html = '<div style="padding:10px 0;font-size:0.85rem;color:var(--text-muted)">' + students.length + ' students &bull; Max marks: ' + maxMarks + '</div>';
-    html += '<table><thead><tr><th style="width:40px">#</th><th>Student Name</th><th>Class</th><th style="width:100px">Marks /' + maxMarks + '</th><th style="width:120px">Remarks</th></tr></thead><tbody>';
+    html += '<table><thead><tr><th style="width:40px">#</th><th>Student Name</th><th>Class</th><th style="width:120px">Marks /' + maxMarks + '</th><th style="width:130px">Feedback</th></tr></thead><tbody>';
 
+    _bulkFeedback = {};
+    _bulkStudentNames = {};
     students.forEach(function(s, i) {
         var ex = existing[s.StudentId];
         var val = ex ? ex.MarksObtained : "";
         var rem = ex ? (ex.Remarks || "") : "";
-        html += '<tr><td>' + (i+1) + '</td><td><strong>' + s.FullName + '</strong></td><td>' + (s.Class||'-') + '</td>';
-        html += '<td><input type="number" min="0" max="' + maxMarks + '" class="bulk-mark-input" data-sid="' + s.StudentId + '" value="' + val + '" style="width:80px;padding:6px 8px;background:var(--bg-secondary);border:1px solid var(--border);border-radius:var(--radius);color:var(--text);font-size:0.9rem"></td>';
-        html += '<td><input type="text" class="bulk-remark-input" data-sid="' + s.StudentId + '" value="' + rem + '" placeholder="optional" style="width:100px;padding:6px 8px;background:var(--bg-secondary);border:1px solid var(--border);border-radius:var(--radius);color:var(--text);font-size:0.85rem"></td></tr>';
+        _bulkFeedback[s.StudentId] = rem;
+        _bulkStudentNames[s.StudentId] = s.FullName || 'Student';
+        var hasFb = !!String(rem).trim();
+        html += '<tr><td>' + (i+1) + '</td><td><strong>' + mqEsc(s.FullName) + '</strong></td><td>' + mqEsc(s.Class||'-') + '</td>';
+        html += '<td><input type="number" min="0" max="' + maxMarks + '" class="bulk-mark-input" data-sid="' + s.StudentId + '" value="' + val + '" style="width:100%;min-width:86px;padding:8px 10px;background:var(--bg-secondary);border:1px solid var(--border);border-radius:var(--radius-sm);color:var(--text);font-size:0.95rem"></td>';
+        html += '<td><button type="button" id="bulk_fb_btn_' + s.StudentId + '" class="btn-feedback' + (hasFb ? ' has-feedback' : '') + '" onclick="openBulkFeedbackDialog(' + s.StudentId + ')"><i class="fas fa-comment-dots" aria-hidden="true"></i> Feedback</button></td></tr>';
     });
 
     html += '</tbody></table>';
@@ -633,19 +769,93 @@ async function loadBulkStudents() {
     document.getElementById("bulkActions").style.display = "block";
 }
 
+function openResultFeedbackModal(resultId) {
+    var r = _resultsById[resultId];
+    if (!r) return;
+    var isAdmin = currentUser.role === 'admin';
+    var meta = mqEsc(r.FullName || 'Student') + ' &bull; ' + mqEsc(r.TestName || 'Test') + ' (' + r.MarksObtained + '/' + r.MaximumMarks + ', Grade ' + (r.Grade || '-') + ')';
+    if (isAdmin) {
+        openModal('<div class="modal-header"><h2><i class="fas fa-comment-dots" style="color:var(--accent)"></i> Student Feedback</h2><button class="modal-close" onclick="closeModal()"><i class="fas fa-times"></i></button></div>' +
+            '<p class="feedback-meta">' + meta + '</p>' +
+            '<form class="modal-form" onsubmit="saveResultFeedback(event,' + resultId + ')">' +
+            '<div class="form-group"><label>Feedback for ' + mqEsc(r.FullName || 'Student') + '</label>' +
+            '<textarea id="rf_feedback" class="feedback-textarea" rows="6" placeholder="Write detailed feedback on performance, strengths, and areas to improve...">' + mqEsc(r.Remarks || '') + '</textarea></div>' +
+            '<div class="modal-actions"><button type="button" class="btn btn-outline" onclick="closeModal()">Cancel</button><button type="submit" class="btn btn-primary"><i class="fas fa-save"></i> Save Feedback</button></div></form>');
+    } else {
+        var fbText = (r.Remarks && String(r.Remarks).trim()) ? mqEsc(r.Remarks) : '<span style="color:var(--text-muted)">No feedback added yet.</span>';
+        openModal('<div class="modal-header"><h2><i class="fas fa-comment-dots" style="color:var(--accent)"></i> Teacher Feedback</h2><button class="modal-close" onclick="closeModal()"><i class="fas fa-times"></i></button></div>' +
+            '<p class="feedback-meta">' + mqEsc(r.TestName || 'Test') + ' &bull; ' + r.MarksObtained + '/' + r.MaximumMarks + ' (Grade ' + (r.Grade || '-') + ')</p>' +
+            '<div class="feedback-read-box">' + fbText + '</div>' +
+            '<div class="modal-actions"><button type="button" class="btn btn-primary" onclick="closeModal()">Close</button></div>');
+    }
+}
+
+async function saveResultFeedback(e, resultId) {
+    e.preventDefault();
+    var text = $('rf_feedback').value.trim();
+    if (_resultsById[resultId]) _resultsById[resultId].Remarks = text;
+    if (_apiCache['/api/results'] && Array.isArray(_apiCache['/api/results'].data)) {
+        _apiCache['/api/results'].data.forEach(function(item) {
+            if (String(item.ResultId) === String(resultId)) item.Remarks = text;
+        });
+    }
+    toast('Feedback saved');
+    closeModal();
+    loadResults();
+    var res = await put('/api/results/' + resultId + '/feedback', { Remarks: text });
+    if (!res.success) {
+        toast(res.error || 'Error saving feedback', 'error');
+        clearApiCache();
+        loadResults();
+    }
+}
+
+function openBulkFeedbackDialog(sid) {
+    var existingOverlay = document.getElementById('bulkFeedbackOverlay');
+    if (existingOverlay) existingOverlay.remove();
+    var name = _bulkStudentNames[sid] || 'Student';
+    var current = _bulkFeedback[sid] || '';
+    var overlay = document.createElement('div');
+    overlay.id = 'bulkFeedbackOverlay';
+    overlay.className = 'modal';
+    overlay.style.zIndex = '1100';
+    overlay.innerHTML = '<div class="modal-overlay" onclick="closeBulkFeedbackDialog()"></div>' +
+        '<div class="modal-content" role="dialog" aria-modal="true" aria-label="Teacher Feedback" style="max-width:560px">' +
+        '<div class="modal-header"><h2><i class="fas fa-comment-dots" style="color:var(--accent)"></i> Feedback for ' + mqEsc(name) + '</h2><button type="button" class="modal-close" aria-label="Close" onclick="closeBulkFeedbackDialog()"><i class="fas fa-times"></i></button></div>' +
+        '<div class="modal-form"><div class="form-group"><label>Teacher Feedback</label>' +
+        '<textarea id="bulk_fb_text" class="feedback-textarea" rows="6" placeholder="Write feedback for ' + mqEsc(name) + '...">' + mqEsc(current) + '</textarea></div>' +
+        '<div class="modal-actions"><button type="button" class="btn btn-outline" onclick="closeBulkFeedbackDialog()">Cancel</button>' +
+        '<button type="button" class="btn btn-primary" onclick="saveBulkFeedbackDialog(' + sid + ')"><i class="fas fa-check"></i> Done</button></div></div></div>';
+    document.body.appendChild(overlay);
+    var ta = document.getElementById('bulk_fb_text');
+    if (ta) ta.focus();
+}
+
+function closeBulkFeedbackDialog() {
+    var el = document.getElementById('bulkFeedbackOverlay');
+    if (el) el.remove();
+}
+
+function saveBulkFeedbackDialog(sid) {
+    var ta = document.getElementById('bulk_fb_text');
+    var val = ta ? ta.value.trim() : '';
+    _bulkFeedback[sid] = val;
+    var btn = document.getElementById('bulk_fb_btn_' + sid);
+    if (btn) btn.classList.toggle('has-feedback', !!val);
+    closeBulkFeedbackDialog();
+}
+
 async function saveBulkResults() {
     var testId = document.getElementById("bulk_test").value;
     if (!testId) { toast("Select a test first", "error"); return; }
 
     var markInputs = document.querySelectorAll(".bulk-mark-input");
-    var remarkInputs = document.querySelectorAll(".bulk-remark-input");
     var entries = [];
 
     markInputs.forEach(function(inp) {
         var sid = inp.getAttribute("data-sid");
         var marks = inp.value;
-        var remarkInp = document.querySelector('.bulk-remark-input[data-sid="' + sid + '"]');
-        var remarks = remarkInp ? remarkInp.value : "";
+        var remarks = _bulkFeedback[sid] || "";
         entries.push({ StudentId: sid, MarksObtained: marks, Remarks: remarks });
     });
 
@@ -665,12 +875,18 @@ async function saveResult(e) {
 
 async function deleteResult(resultId) {
     if (!confirm("Delete this result? You can re-enter it later.")) return;
+    patchCacheArray('/api/results', function(item) { return String(item.ResultId) !== String(resultId); });
+    toast("Result deleted");
+    loadResults();
     var r = await del("/api/results/" + resultId);
-    if (r.success) { toast("Result deleted"); loadResults(); } else toast("Error deleting", "error");
+    if (!r.success) { toast("Error deleting", "error"); clearApiCache(); loadResults(); }
 }
 
 async function deleteTestResults(testId, testName) {
     if (!confirm("Delete ALL results for '" + testName + "'? This will remove marks for every student in this test.")) return;
+    patchCacheArray('/api/results', function(item) { return String(item.TestId) !== String(testId); });
+    toast("Results deleted for " + testName);
+    loadResults();
     var r = await del("/api/results/test/" + testId);
-    if (r.success) { toast(r.deleted + " results deleted for " + testName); loadResults(); } else toast("Error deleting", "error");
+    if (!r.success) { toast("Error deleting", "error"); clearApiCache(); loadResults(); }
 }

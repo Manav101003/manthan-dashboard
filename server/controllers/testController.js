@@ -17,6 +17,9 @@ class TestController {
 
     static async create(req, res) {
         const d = req.body;
+        if (!d.TestName || !String(d.TestName).trim()) {
+            return res.status(400).json({ success: false, error: 'Test name is required' });
+        }
         try {
             const filePath = req.file ? '/uploads/tests/' + req.file.filename : null;
             const testType = d.TestType === 'MCQ' ? 'MCQ' : 'Paper';

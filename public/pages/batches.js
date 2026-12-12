@@ -144,4 +144,11 @@ async function saveBatch(e,id) {
     if(r.success){toast(id?'Updated':'Added');closeModal();loadBatches();}else toast(r.error||'Error','error');
 }
 
-async function deleteBatch(id){if(confirm('Delete this batch?')){const r=await del(`/api/batches/${id}`);if(r.success){toast('Deleted');loadBatches();}else toast(r.error||'Delete failed','error');}}
+async function deleteBatch(id) {
+    if (!confirm('Delete this batch?')) return;
+    patchCacheArray('/api/batches', function(b) { return String(b.BatchId) !== String(id); });
+    toast('Deleted');
+    loadBatches();
+    const r = await del(`/api/batches/${id}`);
+    if (!r.success) { toast(r.error || 'Delete failed', 'error'); clearApiCache(); loadBatches(); }
+}

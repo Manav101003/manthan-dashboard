@@ -14,6 +14,9 @@ class HomeworkController {
 
     static async create(req, res) {
         const d = req.body;
+        if (!d.Title || !String(d.Title).trim()) {
+            return res.status(400).json({ success: false, error: 'Homework title is required' });
+        }
         try {
             await HomeworkModel.create(d);
             await notifyBatch(d.BatchId, 'homework', 'New Homework: ' + d.Title, (d.Subject || '') + ' homework assigned. Due: ' + d.DueDate);

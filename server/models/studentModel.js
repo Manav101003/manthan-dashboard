@@ -3,8 +3,8 @@ const pool = require('../config/db');
 class StudentModel {
     static async findByUsername(username) {
         const res = await pool.query(
-            "SELECT * FROM students WHERE Username=$1 AND Status='Active'",
-            [username]
+            "SELECT * FROM students WHERE LOWER(TRIM(Username))=LOWER(TRIM($1)) AND Status='Active'",
+            [String(username || '').trim()]
         );
         return res.rows[0];
     }
@@ -63,8 +63,8 @@ class StudentModel {
                 data.Class,
                 data.DateOfBirth,
                 primaryBatch,
-                data.Username,
-                data.Password || 'student123',
+                String(data.Username || '').trim(),
+                String(data.Password || 'student123').trim(),
                 data.Gender
             ]
         );

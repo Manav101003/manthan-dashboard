@@ -180,9 +180,24 @@ async function loadDashboard() {
 }
 
 // ═══ Student Personal Dashboard with Notifications ═══
+var _studentDashResults = {};
+function openStudentDashFeedback(idx) {
+    var r = _studentDashResults[idx];
+    if (!r) return;
+    var fbText = (r.Remarks && String(r.Remarks).trim())
+        ? escSearch(r.Remarks)
+        : '<span style="color:var(--text-muted)">No feedback added yet.</span>';
+    openModal('<div class="modal-header"><h2><i class="fas fa-comment-dots" style="color:var(--accent)"></i> Teacher Feedback</h2><button class="modal-close" onclick="closeModal()"><i class="fas fa-times"></i></button></div>' +
+        '<p class="feedback-meta">' + escSearch(r.TestName || 'Test') + ' (' + escSearch(r.Subject || '-') + ') &bull; ' + r.MarksObtained + '/' + r.MaximumMarks + ' (Grade ' + (r.Grade || '-') + ')</p>' +
+        '<div class="feedback-read-box">' + fbText + '</div>' +
+        '<div class="modal-actions"><button type="button" class="btn btn-primary" onclick="closeModal()">Close</button></div>');
+}
+
 async function loadStudentDashboard() {
-    var data = await api('/api/student/dashboard/' + currentUser.id);
-    var notifs = await api('/api/notifications/' + currentUser.id);
+    var [data, notifs] = await Promise.all([
+        api('/api/student/dashboard/' + currentUser.id),
+        api('/api/notifications/' + currentUser.id)
+    ]);
     if (!data || data.error) { $('contentArea').innerHTML = '<div class="empty-state"><i class="fas fa-exclamation-circle"></i><h3>Error loading dashboard</h3></div>'; return; }
 
     var s = data.student;
@@ -195,10 +210,14 @@ async function loadStudentDashboard() {
         return '<tr><td>' + f.Month + ' ' + f.Year + '</td><td>' + formatCurrency(f.TotalFee) + '</td><td>' + formatCurrency(f.PaidAmount) + '</td><td>' + formatCurrency(f.TotalFee - f.PaidAmount) + '</td><td><span class="status-badge status-' + statusCls + '">' + f.Status + '</span></td></tr>';
     }).join('');
 
-    var resultRows = data.results.map(function(r) {
+    _studentDashResults = {};
+    var resultRows = data.results.map(function(r, idx) {
+        _studentDashResults[idx] = r;
         var pct = Math.round(r.MarksObtained / r.MaximumMarks * 100);
         var color = pct >= 75 ? 'var(--success)' : pct >= 50 ? 'var(--warning)' : 'var(--danger)';
-        return '<tr><td><strong>' + r.TestName + '</strong></td><td>' + (r.Subject||'-') + '</td><td>' + r.MarksObtained + '/' + r.MaximumMarks + '</td><td><span style="color:' + color + ';font-weight:700">' + pct + '%</span></td><td><span style="font-weight:700">' + (r.Grade||'-') + '</span></td></tr>';
+        var hasFb = !!(r.Remarks && String(r.Remarks).trim());
+        var fbPreview = hasFb ? '<div class="dash-feedback-preview">' + escSearch(r.Remarks) + '</div>' : '';
+        return '<tr><td><strong>' + escSearch(r.TestName) + '</strong>' + fbPreview + '</td><td>' + escSearch(r.Subject||'-') + '</td><td>' + r.MarksObtained + '/' + r.MaximumMarks + '</td><td><span style="color:' + color + ';font-weight:700">' + pct + '%</span></td><td><span style="font-weight:700">' + (r.Grade||'-') + '</span></td><td><button type="button" class="btn-feedback' + (hasFb ? ' has-feedback' : '') + '" onclick="openStudentDashFeedback(' + idx + ')"><i class="fas fa-comment-dots" aria-hidden="true"></i> Feedback</button></td></tr>';
     }).join('');
 
     var testCards = data.tests.length ? data.tests.map(function(t) {
@@ -255,8 +274,8 @@ async function loadStudentDashboard() {
         '<div class="chart-card"><h3><i class="fas fa-clipboard-list"></i> Your Upcoming Tests</h3><div class="upcoming-list">' + testCards + '</div></div>' +
         '<div class="chart-card"><h3><i class="fas fa-book-open"></i> Pending Homework</h3><div class="upcoming-list">' + hwCards + '</div></div>' +
     '</div>' +
-    '<div style="margin-bottom:24px"><h3 style="margin-bottom:12px"><i class="fas fa-chart-bar" style="color:var(--accent)"></i> Your Results</h3>' +
-    (data.results.length ? '<div class="data-table-container"><table><thead><tr><th>Test</th><th>Subject</th><th>Marks</th><th>Percentage</th><th>Grade</th></tr></thead><tbody>' + resultRows + '</tbody></table></div>' : '<div class="empty-state"><i class="fas fa-chart-bar"></i><p>No results yet</p></div>') +
+    '<div style="margin-bottom:24px"><h3 style="margin-bottom:12px"><i class="fas fa-chart-bar" style="color:var(--accent)"></i> Your Results &amp; Feedback</h3>' +
+    (data.results.length ? '<div class="data-table-container"><table><thead><tr><th>Test</th><th>Subject</th><th>Marks</th><th>Percentage</th><th>Grade</th><th>Feedback</th></tr></thead><tbody>' + resultRows + '</tbody></table></div>' : '<div class="empty-state"><i class="fas fa-chart-bar"></i><p>No results yet</p></div>') +
     '</div>' +
     '<div><h3 style="margin-bottom:12px"><i class="fas fa-receipt" style="color:var(--accent)"></i> Fee History</h3>' +
     (data.fees.length ? '<div class="data-table-container"><table><thead><tr><th>Month</th><th>Total</th><th>Paid</th><th>Due</th><th>Status</th></tr></thead><tbody>' + feeRows + '</tbody></table></div>' : '<div class="empty-state"><i class="fas fa-receipt"></i><p>No fee records</p></div>') +

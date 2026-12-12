@@ -48,9 +48,14 @@ app.use(cors({
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
-// Static files
+// Static files (always revalidate HTML/JS/CSS so deploys take effect immediately)
 app.use(express.static(path.join(__dirname, '..', 'public'), {
-    maxAge: isProduction ? '1d' : 0
+    maxAge: isProduction ? '1d' : 0,
+    setHeaders: (res, filePath) => {
+        if (/\.(html|js|css)$/i.test(filePath)) {
+            res.setHeader('Cache-Control', 'no-cache');
+        }
+    }
 }));
 
 // Session configuration

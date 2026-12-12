@@ -23,20 +23,98 @@ let chartInstances = {};
   });
 })();
 
-// ─── UTILITY ───
+// ─── UTILITY (Stale-While-Revalidate + Persistent Cache) ───
 const $ = id => document.getElementById(id);
-const api = async (url, opts) => {
+const API_CACHE_STORAGE_KEY = 'manthan_api_cache_v1';
+const _apiCache = (function() {
     try {
-        const fullUrl = url.startsWith('http') ? url : ((API || '') + url);
-        const r = await fetch(fullUrl, {
-            headers: { 'Content-Type': 'application/json' },
-            credentials: 'include',
-            ...opts
-        });
-        return r.json();
-    } catch (e) {
-        return { error: e.message };
+        var raw = localStorage.getItem(API_CACHE_STORAGE_KEY);
+        var parsed = raw ? JSON.parse(raw) : {};
+        if (parsed && typeof parsed === 'object') {
+            for (var k in parsed) { if (parsed[k]) parsed[k].stale = true; }
+            return Object.assign(Object.create(null), parsed);
+        }
+    } catch (e) {}
+    return Object.create(null);
+})();
+function persistApiCache() {
+    try {
+        var out = {};
+        for (var k in _apiCache) {
+            if (_apiCache[k]) out[k] = { ts: _apiCache[k].ts, data: _apiCache[k].data };
+        }
+        localStorage.setItem(API_CACHE_STORAGE_KEY, JSON.stringify(out));
+    } catch (e) {}
+}
+const _apiInFlight = Object.create(null);
+const API_CACHE_TTL = 15000;
+function clearApiCache() {
+    for (var k in _apiCache) delete _apiCache[k];
+    try { localStorage.removeItem(API_CACHE_STORAGE_KEY); } catch (e) {}
+}
+function invalidateApiCache(url) {
+    var base = String(url || '').split('?')[0].split('/').slice(0, 3).join('/');
+    for (var k in _apiCache) {
+        if (k.startsWith(base) || k.startsWith('/api/dashboard') || k.startsWith('/api/student/dashboard') || k.startsWith('/api/activity') || k.startsWith('/api/notifications') || k.startsWith('/api/reminders')) {
+            _apiCache[k].stale = true;
+        }
     }
+}
+function patchCacheArray(urlPrefix, filterFn) {
+    for (var k in _apiCache) {
+        if (k.startsWith(urlPrefix) && Array.isArray(_apiCache[k].data)) {
+            _apiCache[k].data = _apiCache[k].data.filter(filterFn);
+            _apiCache[k].ts = Date.now();
+        }
+    }
+    persistApiCache();
+}
+function fetchAndStore(url, opts, isGet) {
+    if (isGet && _apiInFlight[url]) return _apiInFlight[url];
+    const run = (async () => {
+        try {
+            const fullUrl = url.startsWith('http') ? url : ((API || '') + url);
+            const r = await fetch(fullUrl, {
+                headers: { 'Content-Type': 'application/json' },
+                credentials: 'include',
+                ...opts
+            });
+            const data = await r.json();
+            if (isGet && r.ok && data && !data.error) {
+                var prev = _apiCache[url];
+                var changed = !prev || JSON.stringify(prev.data) !== JSON.stringify(data);
+                _apiCache[url] = { ts: Date.now(), stale: false, data };
+                persistApiCache();
+                if (prev && changed && currentUser) {
+                    var modal = $('modal');
+                    var modalClosed = !modal || modal.classList.contains('hidden');
+                    if (modalClosed && typeof _pageLoaders === 'object' && _pageLoaders[currentPage]) {
+                        _pageLoaders[currentPage]();
+                    }
+                }
+            }
+            return data;
+        } catch (e) {
+            return { error: e.message };
+        } finally {
+            if (isGet) delete _apiInFlight[url];
+        }
+    })();
+    if (isGet) _apiInFlight[url] = run;
+    return run;
+}
+const api = async (url, opts) => {
+    const method = (opts && opts.method ? String(opts.method) : 'GET').toUpperCase();
+    const isGet = method === 'GET';
+    if (!isGet) invalidateApiCache(url);
+    if (isGet && _apiCache[url]) {
+        var entry = _apiCache[url];
+        if (entry.stale || (Date.now() - entry.ts) >= API_CACHE_TTL) {
+            fetchAndStore(url, opts, true);
+        }
+        return entry.data;
+    }
+    return fetchAndStore(url, opts, isGet);
 };
 const post = (url, data) => api(url, { method: 'POST', body: JSON.stringify(data) });
 const put = (url, data) => api(url, { method: 'PUT', body: JSON.stringify(data) });
@@ -61,6 +139,7 @@ function modalFocusable() {
     return Array.prototype.slice.call(document.querySelectorAll('#modalContent a[href], #modalContent button:not([disabled]), #modalContent textarea, #modalContent input, #modalContent select, #modalContent [tabindex]:not([tabindex="-1"])'));
 }
 function closeModal() {
+    if (typeof stopQuizTimer === 'function') stopQuizTimer();
     var modal = $('modal');
     if (!modal || modal.classList.contains('hidden')) return;
     modal.classList.add('hidden');
@@ -218,6 +297,12 @@ function openSearchResult(id) {
 // ─── ACCESSIBILITY HELPERS ───
 function decorateA11y(root) {
     root = root || document;
+    root.querySelectorAll('.modal-close:not([aria-label])').forEach(function(el) {
+        el.setAttribute('aria-label', 'Close');
+    });
+    root.querySelectorAll('.action-btn.delete:not([aria-label]):not([title])').forEach(function(el) {
+        el.setAttribute('aria-label', 'Delete');
+    });
     root.querySelectorAll('button[title]:not([aria-label]), a[title]:not([aria-label])').forEach(function(el) {
         el.setAttribute('aria-label', el.getAttribute('title'));
     });
@@ -271,10 +356,17 @@ function initA11yObserver() {
     });
     if (!window.MutationObserver) return;
     var opts = { childList: true, subtree: true };
+    var areaRaf = 0, modalRaf = 0;
     var area = $('contentArea');
-    if (area) new MutationObserver(function() { decorateA11y(area); }).observe(area, opts);
+    if (area) new MutationObserver(function() {
+        if (areaRaf) return;
+        areaRaf = requestAnimationFrame(function() { areaRaf = 0; decorateA11y(area); });
+    }).observe(area, opts);
     var modal = $('modalContent');
-    if (modal) new MutationObserver(function() { decorateA11y(modal); }).observe(modal, opts);
+    if (modal) new MutationObserver(function() {
+        if (modalRaf) return;
+        modalRaf = requestAnimationFrame(function() { modalRaf = 0; decorateA11y(modal); });
+    }).observe(modal, opts);
 }
 
 // ─── TIME FORMAT HELPERS ───
@@ -316,9 +408,24 @@ document.addEventListener('DOMContentLoaded', function() {
 
     $('loginForm').addEventListener('submit', async function(e) {
         e.preventDefault();
-        var r = await post('/api/login', { username: $('loginUsername').value, password: $('loginPassword').value, role: $('loginRole').value });
-        if (r.success) { currentUser = r.user; localStorage.setItem('manthan_user', JSON.stringify(r.user)); $('loginScreen').classList.add('hidden'); $('mainApp').classList.remove('hidden'); initApp(); }
-        else $('loginError').textContent = r.message || 'Login failed';
+        var r = await post('/api/login', { username: $('loginUsername').value.trim(), password: $('loginPassword').value, role: $('loginRole').value });
+        if (r.success) {
+            clearApiCache();
+            currentUser = r.user;
+            localStorage.setItem('manthan_user', JSON.stringify(r.user));
+            $('loginError').textContent = '';
+            $('loginScreen').classList.add('hidden');
+            $('mainApp').classList.remove('hidden');
+            initApp();
+        } else {
+            $('loginError').textContent = r.message || 'Login failed';
+        }
+    });
+
+    ['loginUsername', 'loginPassword'].forEach(function(id) {
+        $(id).addEventListener('input', function() {
+            if ($('loginError').textContent) $('loginError').textContent = '';
+        });
     });
 
     document.querySelectorAll('.role-btn').forEach(function(b) {
@@ -326,6 +433,11 @@ document.addEventListener('DOMContentLoaded', function() {
             document.querySelectorAll('.role-btn').forEach(function(x) { x.classList.remove('active'); });
             b.classList.add('active');
             $('loginRole').value = b.dataset.role;
+            $('loginUsername').value = '';
+            $('loginPassword').value = '';
+            $('loginError').textContent = '';
+            var kicker = document.querySelector('.login-kicker');
+            if (kicker) kicker.textContent = b.dataset.role === 'admin' ? 'Tutor workspace' : 'Student portal';
         });
     });
 
@@ -342,7 +454,17 @@ document.addEventListener('DOMContentLoaded', function() {
         sidebarLogo.title = label;
     });
     $('mobileMenuBtn').addEventListener('click', function() { toggleMobileSidebar(); });
-    $('logoutBtn').addEventListener('click', function() { currentUser = null; localStorage.removeItem('manthan_user'); if (socket) socket.disconnect(); $('mainApp').classList.add('hidden'); $('loginScreen').classList.remove('hidden'); });
+    $('logoutBtn').addEventListener('click', function() {
+        clearApiCache();
+        currentUser = null;
+        localStorage.removeItem('manthan_user');
+        if (socket) socket.disconnect();
+        $('loginUsername').value = '';
+        $('loginPassword').value = '';
+        $('loginError').textContent = '';
+        $('mainApp').classList.add('hidden');
+        $('loginScreen').classList.remove('hidden');
+    });
     $('notificationBell').addEventListener('click', function(e) {
         e.stopPropagation();
         var panel = $('notifPanel');
@@ -364,6 +486,14 @@ document.addEventListener('DOMContentLoaded', function() {
     });
 });
 
+function prefetchCommonData() {
+    if (!currentUser) return;
+    var urls = currentUser.role === 'admin'
+        ? ['/api/students', '/api/batches', '/api/tests', '/api/results', '/api/fees', '/api/fees/pending', '/api/homework', '/api/settings']
+        : ['/api/tests', '/api/results?studentId=' + currentUser.id, '/api/homework', '/api/attendance?studentId=' + currentUser.id, '/api/fees?studentId=' + currentUser.id];
+    urls.forEach(function(u) { api(u); });
+}
+
 function initApp() {
     var searchBox = document.querySelector('.top-bar .search-box');
     if (searchBox) searchBox.style.display = currentUser.role === 'admin' ? '' : 'none';
@@ -373,6 +503,7 @@ function initApp() {
     navigate('dashboard');
     loadNotifications();
     initSocket();
+    setTimeout(prefetchCommonData, 250);
     if (!window._notifPoll) {
         window._notifPoll = setInterval(function() { if (currentUser) loadNotifications(); }, 45000);
         document.addEventListener('visibilitychange', function() {
@@ -390,12 +521,12 @@ function initSocket() {
     socket = io(socketTarget, { withCredentials: true });
     socket.emit('register', { role: currentUser.role, id: currentUser.id });
 
-    socket.on('attendance_updated', function() { if (currentPage === 'attendance' || currentPage === 'dashboard') navigate(currentPage); });
-    socket.on('homework_updated', function() { if (currentPage === 'homework' || currentPage === 'dashboard') navigate(currentPage); });
-    socket.on('test_updated', function() { if (currentPage === 'tests' || currentPage === 'dashboard') navigate(currentPage); });
-    socket.on('results_updated', function() { if (currentPage === 'results' || currentPage === 'dashboard') navigate(currentPage); });
-    socket.on('notice_updated', function() { if (currentPage === 'notices' || currentPage === 'dashboard') navigate(currentPage); });
-    socket.on('fee_updated', function() { if (currentPage === 'fees' || currentPage === 'dashboard') navigate(currentPage); });
+    socket.on('attendance_updated', function() { clearApiCache(); if (currentPage === 'attendance' || currentPage === 'dashboard') navigate(currentPage); });
+    socket.on('homework_updated', function() { clearApiCache(); if (currentPage === 'homework' || currentPage === 'dashboard') navigate(currentPage); });
+    socket.on('test_updated', function() { clearApiCache(); if (currentPage === 'tests' || currentPage === 'dashboard') navigate(currentPage); });
+    socket.on('results_updated', function() { clearApiCache(); if (currentPage === 'results' || currentPage === 'dashboard') navigate(currentPage); });
+    socket.on('notice_updated', function() { clearApiCache(); if (currentPage === 'notices' || currentPage === 'dashboard') navigate(currentPage); });
+    socket.on('fee_updated', function() { clearApiCache(); if (currentPage === 'fees' || currentPage === 'dashboard') navigate(currentPage); });
 
     socket.on('notification', function(data) {
         loadNotifications();
@@ -507,6 +638,7 @@ function navigate(page) {
     closeMobileSidebar();
 
     var loaders = { dashboard: loadDashboard, students: loadStudents, batches: loadBatches, attendance: loadAttendance, fees: loadFees, homework: loadHomework, tests: loadTests, results: loadResults, notices: loadNotices, timetable: loadTimetable, reports: loadReports, settings: loadSettings };
+    window._pageLoaders = loaders;
     if (loaders[page]) loaders[page]();
 }
 

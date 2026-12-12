@@ -132,7 +132,7 @@ async function saveStudent(e, id) {
     checks.forEach(function(c) { selectedSubjects.push(c.value); });
     if (!selectedSubjects.length) { toast('Select at least one subject', 'error'); return; }
 
-    var data = { FullName: $('sf_name').value, Class: cls, FatherName: $('sf_father').value, MotherName: $('sf_mother').value, StudentPhone: $('sf_phone').value, ParentPhone: $('sf_pphone').value, DateOfBirth: $('sf_dob').value, Gender: $('sf_gender').value, Username: $('sf_user').value, Address: $('sf_addr').value, Subjects: selectedSubjects, BatchId: $('sf_batch') ? ($('sf_batch').value || null) : null };
+    var data = { FullName: $('sf_name').value, Class: cls, FatherName: $('sf_father').value, MotherName: $('sf_mother').value, StudentPhone: $('sf_phone').value, ParentPhone: $('sf_pphone').value, DateOfBirth: $('sf_dob').value, Gender: $('sf_gender').value, Username: $('sf_user').value.trim(), Address: $('sf_addr').value, Subjects: selectedSubjects, BatchId: $('sf_batch') ? ($('sf_batch').value || null) : null };
     if ($('sf_pass') && $('sf_pass').value.trim()) {
         data.Password = $('sf_pass').value.trim();
     } else if (!id) {
@@ -161,7 +161,14 @@ async function editStudentById(id) {
 }
 
 function editStudent(s) { editStudentById(s.StudentId); }
-async function deleteStudent(id) { if (confirm('Delete this student?')) { await del('/api/students/' + id); toast('Student deleted'); loadStudents(); } }
+async function deleteStudent(id) {
+    if (!confirm('Delete this student?')) return;
+    patchCacheArray('/api/students', function(s) { return String(s.StudentId) !== String(id); });
+    toast('Student deleted');
+    loadStudents();
+    var r = await del('/api/students/' + id);
+    if (r && r.error) { toast(r.error, 'error'); clearApiCache(); loadStudents(); }
+}
 
 async function viewStudent(id) {
     var s = await api('/api/students/' + id);

@@ -419,7 +419,7 @@ async function showPendingPayments() {
     }).join('');
 
     openModal('<div class="modal-header"><h2><i class="fas fa-check-double"></i> Verify UPI Payments</h2><button class="modal-close" onclick="closeModal()"><i class="fas fa-times"></i></button></div>' +
-        '<div style="max-height:60vh;overflow-y:auto"><table><thead><tr><th>Student</th><th>Fee Month</th><th>Amount</th><th>Transaction ID</th><th>Submitted</th><th>Action</th></tr></thead>' +
+        '<div class="data-table-container" style="max-height:60vh;overflow:auto"><table><thead><tr><th>Student</th><th>Fee Month</th><th>Amount</th><th>Transaction ID</th><th>Submitted</th><th>Action</th></tr></thead>' +
         '<tbody>' + (rows || '<tr><td colspan="6" style="text-align:center;padding:24px;color:var(--text-muted)"><i class="fas fa-check-circle" style="font-size:2rem;display:block;margin-bottom:8px;color:var(--success)"></i>No pending payments to verify</td></tr>') + '</tbody></table></div>');
 }
 

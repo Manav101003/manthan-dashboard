@@ -72,6 +72,27 @@ class ResultController {
         }
     }
 
+    static async updateFeedback(req, res) {
+        try {
+            const feedback = String(req.body.Remarks ?? req.body.feedback ?? '').trim();
+            const row = await ResultModel.updateFeedback(req.params.id, feedback);
+            if (!row) return res.status(404).json({ success: false, message: 'Result not found' });
+
+            const studentId = row.studentid || row.StudentId;
+            if (feedback && studentId) {
+                await notify(studentId, 'result', 'Teacher Feedback Added', feedback.slice(0, 120));
+            }
+            const io = getIO();
+            if (io) {
+                if (studentId) io.to('user_' + studentId).emit('notification', { type: 'result' });
+                io.emit('results_updated');
+            }
+            res.json({ success: true });
+        } catch (e) {
+            res.status(500).json({ success: false, error: e.message });
+        }
+    }
+
     static async deleteByTest(req, res) {
         try {
             const count = await ResultModel.deleteByTestId(req.params.testId);

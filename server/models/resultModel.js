@@ -36,6 +36,14 @@ class ResultModel {
         return r.rowCount;
     }
 
+    static async updateFeedback(id, feedback) {
+        const res = await pool.query(
+            'UPDATE results SET Remarks=$1 WHERE ResultId=$2 RETURNING StudentId, TestId',
+            [feedback, id]
+        );
+        return res.rows[0];
+    }
+
     static async deleteById(id) {
         await pool.query('DELETE FROM results WHERE ResultId=$1', [id]);
     }

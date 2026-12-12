@@ -68,6 +68,9 @@ class StudentController {
             await notifyAdmin('student', 'New student added', d.FullName + ' · Class ' + d.Class);
             res.json({ success: true, id: newId, batchId: primaryBatch });
         } catch (e) {
+            if (e.code === '23505') {
+                return res.status(409).json({ success: false, error: 'Username already exists. Please choose a different username.' });
+            }
             res.status(500).json({ success: false, error: e.message });
         }
     }
@@ -98,6 +101,9 @@ class StudentController {
 
             res.json({ success: true, batchId: primaryBatch });
         } catch (e) {
+            if (e.code === '23505') {
+                return res.status(409).json({ success: false, error: 'Username already exists. Please choose a different username.' });
+            }
             res.status(500).json({ success: false, error: e.message });
         }
     }
@@ -107,6 +113,9 @@ class StudentController {
             await StudentModel.delete(req.params.id);
             res.json({ success: true });
         } catch (e) {
+            if (e.code === '23505') {
+                return res.status(409).json({ success: false, error: 'Username already exists. Please choose a different username.' });
+            }
             res.status(500).json({ success: false, error: e.message });
         }
     }
@@ -120,6 +129,9 @@ class StudentController {
             await StudentModel.updatePassword(req.params.id, String(password).trim());
             res.json({ success: true, message: 'Password updated successfully' });
         } catch (e) {
+            if (e.code === '23505') {
+                return res.status(409).json({ success: false, error: 'Username already exists. Please choose a different username.' });
+            }
             res.status(500).json({ success: false, error: e.message });
         }
     }
